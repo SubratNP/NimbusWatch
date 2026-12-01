@@ -22,6 +22,11 @@ class Settings(BaseSettings):
     AWS_SECRET_ACCESS_KEY: str | None = os.getenv("AWS_SECRET_ACCESS_KEY", None)
     AWS_SESSION_TOKEN: str | None = os.getenv("AWS_SESSION_TOKEN", None)
     
+    # CloudTrail attack detection (live mode): how far back LookupEvents is searched, and a
+    # per-event-name cap so one noisy API cannot exhaust the 2 req/s LookupEvents quota
+    CLOUDTRAIL_LOOKBACK_HOURS: float = Field(24.0, validation_alias="NIMBUS_CLOUDTRAIL_LOOKBACK_HOURS")
+    CLOUDTRAIL_MAX_EVENTS_PER_NAME: int = Field(1000, validation_alias="NIMBUS_CLOUDTRAIL_MAX_EVENTS")
+
     # Database
     DATABASE_URL: str = os.getenv("DATABASE_URL", f"sqlite:///{BASE_DIR}/nimbuswatch.db")
     
