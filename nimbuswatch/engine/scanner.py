@@ -5,6 +5,8 @@ from typing import List, Dict, Any
 from botocore.exceptions import ClientError
 
 from nimbuswatch.aws.client_factory import aws_clients
+from nimbuswatch.config import settings
+from nimbuswatch.engine.extended_checks import CHECKS, ScanContext
 from nimbuswatch.engine.rule_loader import catalog
 from nimbuswatch.schemas.rules import MisconfigurationRule
 from nimbuswatch.schemas.scoring import parse_cvss_vector
@@ -18,7 +20,7 @@ class ConfigurationScanner:
         self.clients = aws_clients
 
     def run_all_scans(self) -> List[Dict[str, Any]]:
-        """Run evaluations across all 5 target services: IAM, S3, EC2, CloudTrail, RDS."""
+        """Run the original per-service scans, then every registered extended check."""
         findings: List[Dict[str, Any]] = []
 
         findings.extend(self.scan_iam())
@@ -26,7 +28,45 @@ class ConfigurationScanner:
         findings.extend(self.scan_ec2())
         findings.extend(self.scan_cloudtrail())
         findings.extend(self.scan_rds())
+        findings.extend(self.run_extended_checks())
 
+        return findings
+
+    # --------------------------------------------------------------------------
+    # Extended CIS v7.1.0 / FSBP checks (engine/extended_checks.py)
+    # --------------------------------------------------------------------------
+    def run_extended_checks(self) -> List[Dict[str, Any]]:
+        findings: List[Dict[str, Any]] = []
+        ctx = ScanContext(self.clients, settings.AWS_REGION)
+        for rule in sorted(catalog.get_misconfiguration_rules(), key=lambda r: r.rule_id):
+            check_fn = CHECKS.get(rule.rule_id)
+            if not check_fn:
+                continue
+            try:
+                for res in check_fn(ctx):
+                    cli = rule.remediation_cli
+                    for key, value in res.placeholders.items():
+                        cli = cli.replace(f"<{key}>", str(value))
+                    findings.append(self._create_finding_dict(
+                        rule=rule,
+                        resource_id=res.resource_id,
+                        resource_arn=res.resource_arn,
+                        status=res.status,
+                        details=res.details,
+                        remediation_cli=cli,
+                    ))
+            except Exception as e:
+                # Same convention as the legacy checks: an unevaluable control is reported, not hidden
+                code = e.response.get("Error", {}).get("Code") if isinstance(e, ClientError) else type(e).__name__
+                logger.error(f"Error evaluating {rule.rule_id}: {e}")
+                findings.append(self._create_finding_dict(
+                    rule=rule,
+                    resource_id=f"{rule.service.lower()}-check-error",
+                    resource_arn=f"arn:aws:{rule.service.lower()}:::evaluation-error",
+                    status="FAIL",
+                    details={"error": str(e), "error_code": code},
+                    remediation_cli=rule.remediation_cli,
+                ))
         return findings
 
     # --------------------------------------------------------------------------
@@ -91,8 +131,27 @@ class ConfigurationScanner:
                     ))
             except Exception as e:
                 logger.error(f"Error checking IAM policies: {e}")
+                findings.append(self._create_finding_dict(
+                    rule=rule,
+                    resource_id="account-iam-policies",
+                    resource_arn="arn:aws:iam:::policies",
+                    status="FAIL",
+                    details={"error": str(e)},
+                    remediation_cli=rule.remediation_cli
+                ))
 
         return findings
+
+    def _get_regional_s3_client(self, bucket_name: str, default_s3):
+        """Retrieve a region-specific S3 client to avoid cross-region location constraint errors."""
+        try:
+            loc = default_s3.get_bucket_location(Bucket=bucket_name).get("LocationConstraint")
+            if loc:
+                region = "eu-west-1" if loc == "EU" else loc
+                return self.clients.get_client("s3", region_name=region)
+        except Exception:
+            pass
+        return default_s3
 
     def _check_wildcard_statements(self, doc: Any) -> bool:
         if isinstance(doc, str):
@@ -125,19 +184,45 @@ class ConfigurationScanner:
 
         try:
             buckets = s3.list_buckets().get("Buckets", [])
-        except Exception as e:
+        except ClientError as e:
             logger.error(f"Error listing S3 buckets: {e}")
+            for rule in rules.values():
+                findings.append(self._create_finding_dict(
+                    rule=rule,
+                    resource_id="account-s3-service",
+                    resource_arn="arn:aws:s3:::account",
+                    status="FAIL",
+                    details={"error": str(e)},
+                    remediation_cli=rule.remediation_cli
+                ))
+            return findings
+        except Exception as e:
+            logger.error(f"Unexpected error listing S3 buckets: {e}")
+            return findings
+
+        if not buckets:
+            # Clean compliant status if account has no S3 buckets
+            for rule in rules.values():
+                findings.append(self._create_finding_dict(
+                    rule=rule,
+                    resource_id="no-s3-buckets-in-account",
+                    resource_arn="arn:aws:s3:::none",
+                    status="PASS",
+                    details={"message": "No S3 buckets provisioned in this account"},
+                    remediation_cli=rule.remediation_cli
+                ))
             return findings
 
         for bucket in buckets:
             bucket_name = bucket["Name"]
             bucket_arn = f"arn:aws:s3:::{bucket_name}"
+            bucket_s3 = self._get_regional_s3_client(bucket_name, s3)
 
             # NW-AWS-S3-001: Public Access Block
             if "NW-AWS-S3-001" in rules:
                 rule = rules["NW-AWS-S3-001"]
                 try:
-                    pab = s3.get_public_access_block(Bucket=bucket_name).get("PublicAccessBlockConfiguration", {})
+                    pab = bucket_s3.get_public_access_block(Bucket=bucket_name).get("PublicAccessBlockConfiguration", {})
                     is_compliant = (
                         pab.get("BlockPublicAcls") is True
                         and pab.get("IgnorePublicAcls") is True
@@ -151,9 +236,15 @@ class ConfigurationScanner:
                     if code in ("NoSuchPublicAccessBlockConfiguration", "404"):
                         status = "FAIL"
                         details = {"reason": "No PublicAccessBlock configuration defined"}
+                    elif code in ("AccessDenied", "403"):
+                        status = "FAIL"
+                        details = {"reason": "AccessDenied reading PublicAccessBlock configuration"}
                     else:
                         status = "FAIL"
                         details = {"error": str(e)}
+                except Exception as e:
+                    status = "FAIL"
+                    details = {"error": str(e)}
 
                 findings.append(self._create_finding_dict(
                     rule=rule,
@@ -168,7 +259,7 @@ class ConfigurationScanner:
             if "NW-AWS-S3-002" in rules:
                 rule = rules["NW-AWS-S3-002"]
                 try:
-                    enc = s3.get_bucket_encryption(Bucket=bucket_name).get("ServerSideEncryptionConfiguration", {})
+                    enc = bucket_s3.get_bucket_encryption(Bucket=bucket_name).get("ServerSideEncryptionConfiguration", {})
                     rules_list = enc.get("Rules", [])
                     status = "PASS" if rules_list else "FAIL"
                     details = {"rules_count": len(rules_list)}
@@ -177,9 +268,15 @@ class ConfigurationScanner:
                     if code in ("ServerSideEncryptionConfigurationNotFoundError", "404"):
                         status = "FAIL"
                         details = {"reason": "ServerSideEncryption configuration missing"}
+                    elif code in ("AccessDenied", "403"):
+                        status = "FAIL"
+                        details = {"reason": "AccessDenied reading ServerSideEncryption configuration"}
                     else:
                         status = "FAIL"
                         details = {"error": str(e)}
+                except Exception as e:
+                    status = "FAIL"
+                    details = {"error": str(e)}
 
                 findings.append(self._create_finding_dict(
                     rule=rule,
@@ -239,8 +336,25 @@ class ConfigurationScanner:
                         details={"group_id": sg_id, "group_name": sg_name, "open_ingress": open_rules},
                         remediation_cli=rule.remediation_cli.replace("<group_id>", sg_id)
                     ))
+                if not sgs:
+                    findings.append(self._create_finding_dict(
+                        rule=rule,
+                        resource_id="no-security-groups-in-region",
+                        resource_arn="arn:aws:ec2:::none",
+                        status="PASS",
+                        details={"message": "No security groups found in region"},
+                        remediation_cli=rule.remediation_cli
+                    ))
             except Exception as e:
                 logger.error(f"Error checking EC2 Security Groups: {e}")
+                findings.append(self._create_finding_dict(
+                    rule=rule,
+                    resource_id="ec2-security-groups",
+                    resource_arn="arn:aws:ec2:::security-groups",
+                    status="FAIL",
+                    details={"error": str(e)},
+                    remediation_cli=rule.remediation_cli
+                ))
 
         # NW-AWS-EC2-002: EBS Default Encryption in Region
         if "NW-AWS-EC2-002" in rules:
@@ -336,12 +450,32 @@ class ConfigurationScanner:
     def scan_rds(self) -> List[Dict[str, Any]]:
         findings = []
         rules = {r.rule_id: r for r in catalog.get_misconfiguration_rules("RDS")}
-        rds = self.clients.get_client("rds")
-
         try:
+            rds = self.clients.get_client("rds")
             instances = rds.describe_db_instances().get("DBInstances", [])
         except Exception as e:
             logger.error(f"Error describing RDS instances: {e}")
+            for rule in rules.values():
+                findings.append(self._create_finding_dict(
+                    rule=rule,
+                    resource_id="rds-service",
+                    resource_arn="arn:aws:rds:::service",
+                    status="FAIL",
+                    details={"error": str(e)},
+                    remediation_cli=rule.remediation_cli
+                ))
+            return findings
+
+        if not instances:
+            for rule in rules.values():
+                findings.append(self._create_finding_dict(
+                    rule=rule,
+                    resource_id="no-rds-instances-in-region",
+                    resource_arn="arn:aws:rds:::none",
+                    status="PASS",
+                    details={"message": "No RDS DB instances provisioned in this region"},
+                    remediation_cli=rule.remediation_cli
+                ))
             return findings
 
         for instance in instances:
