@@ -3,7 +3,7 @@ title: "CloudTrail Multi-Region Trail Not Configured"
 description: "AWS CloudTrail must record API activity across all AWS regions to detect unauthorized lateral movement or resource creation in secondary or unmonitored regions."
 service: "CloudTrail"
 severity_vector: "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:L/A:N"
-cis_control_v7: "3.2 Ensure CloudTrail is enabled across all regions"
+cis_control_v7: "4.1 Ensure CloudTrail is enabled in all regions (CIS AWS v7.1.0)"
 remediation_cli: "aws cloudtrail update-trail --name <trail_name> --is-multi-region-trail"
 detection_logic:
   check_type: "cloudtrail_multiregion"
